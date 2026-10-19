@@ -68,6 +68,23 @@ export async function getActiveSelection(
   };
 }
 
+/**
+ * 读取当前数据表的首条记录 id（侧边栏初始化时未显式选记录的默认来源）。
+ * 空表返回 null；读取失败按 withReadTimeout 抛出，交由调用方既有 catch 处理。
+ */
+export async function getFirstRecordId(
+  tableId: string,
+  timeoutMs = DEFAULT_READ_TIMEOUT_MS,
+  openTable: (
+    id: string,
+  ) => PromiseLike<{ getRecordIdList: () => PromiseLike<string[]> }> = (id) =>
+    bitable.base.getTable(id),
+): Promise<string | null> {
+  const table = await withReadTimeout("获取数据表", openTable(tableId), timeoutMs);
+  const recordIds = await withReadTimeout("获取记录列表", table.getRecordIdList(), timeoutMs);
+  return recordIds.filter(Boolean)[0] ?? null;
+}
+
 export function getCurrentRecordIds(selection: FeishuSelection): string[] {
   return selection.recordId ? [selection.recordId] : [];
 }

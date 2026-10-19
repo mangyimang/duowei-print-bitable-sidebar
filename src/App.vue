@@ -27,6 +27,7 @@ import {
 import {
   getActiveSelection,
   getCurrentRecordIds,
+  getFirstRecordId,
   sameContext,
   selectRecordIds,
   setPickedRecord,
@@ -415,13 +416,23 @@ async function loadRecords(useBatchPicker = false) {
     batchPreviewStale.value = false;
   }
   try {
-    const active = await getActiveSelection();
+    let active = await getActiveSelection();
     selection.value = active;
-    const ids = getCurrentRecordIds(active);
+    let ids = getCurrentRecordIds(active);
     await assertCurrentContext(active, revision);
     if (!ids.length) {
-      status.value = "尚未选择打印记录，请点击「选择记录」";
-      return;
+      // 侧边栏宿主无「当前展开记录」，未显式选择时自动取数据表首条，免去每次选记录
+      const first = await getFirstRecordId(active.tableId);
+      if (first) {
+        setPickedRecord({ tableId: active.tableId, viewId: active.viewId, recordId: first });
+        active = { ...active, recordId: first };
+        ids = [first];
+        selection.value = active;
+        await assertCurrentContext(active, revision);
+      } else {
+        status.value = "尚未选择打印记录，请点击「选择记录」";
+        return;
+      }
     }
     const job = await loadPrintJob(active, ids);
     await assertCurrentContext(active, revision);

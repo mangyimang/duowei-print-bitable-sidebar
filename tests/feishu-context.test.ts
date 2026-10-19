@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   getActiveSelection,
   getCurrentRecordIds,
+  getFirstRecordId,
   sameContext,
   selectRecordIds,
 } from "../src/host/feishu-context.ts";
@@ -57,4 +58,25 @@ test("UT-BATCH-10: cancelling the record picker returns an empty candidate witho
     async () => [],
   );
   assert.deepEqual(ids, []);
+});
+
+test("SPEC-CTX-03: sidebar init defaults to the table's first record when none is selected", async () => {
+  const recordId = await getFirstRecordId("table-1", 1000, async () => ({
+    getRecordIdList: async () => ["", "record-a", "record-b"],
+  }));
+  assert.equal(recordId, "record-a");
+});
+
+test("SPEC-CTX-03: an empty table yields no auto record", async () => {
+  const recordId = await getFirstRecordId("table-1", 1000, async () => ({
+    getRecordIdList: async () => [],
+  }));
+  assert.equal(recordId, null);
+});
+
+test("SPEC-CTX-03: a hanging table read fails within the configured timeout", async () => {
+  await assert.rejects(
+    () => getFirstRecordId("table-1", 10, () => new Promise<never>(() => undefined)),
+    { message: /读取多维表格数据超时：获取数据表/ },
+  );
 });
