@@ -113,8 +113,8 @@ test("CT-UX-05/09: template switching remains behind the unsaved-draft guard", (
   const guardedSelection = source.match(/function requestTemplateSelection\([\s\S]*?\n\}/)?.[0] ?? "";
   assert.match(guardedSelection, /shouldGuardUnsavedNavigation\(refreshTemplateDirtyState\(\)\)/);
   assert.match(guardedSelection, /pendingPreviewTemplateId\.value = id/);
-  assert.match(source, /@click="requestTemplateSelection\('automatic'\)"/);
-  assert.match(source, /@click="requestTemplateSelection\(item\.id\)"/);
+    assert.match(source, /@click="requestTemplateSelection\('automatic'\)"/);
+  assert.match(source, /@click="requestTemplateSelection\(entry\.item\.id\)"/);
 });
 
 test("BUG-BATCH-SAVE: switching templates restores only that template's saved records", () => {

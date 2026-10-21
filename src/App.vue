@@ -70,7 +70,7 @@ import {
   getBatchReadFailureFeedback,
 } from "./components/batch-read-feedback.ts";
 import { getBatchWorkspaceActionState } from "./components/batch-workspace-action-state.ts";
-import { normalizeTemplateName } from "./components/template-management.ts";
+import { normalizeTemplateName, orderTemplatesWithFirstDefault } from "./components/template-management.ts";
 import {
   DESIGNER_COMPONENT_GROUPS,
   type DesignerComponentType,
@@ -197,6 +197,28 @@ const currentTemplateName = computed(() => draftTemplateId.value
 const visibleTemplateCount = computed(() => templateCollection.value.templates.length
   + ((!templateCollection.value.templates.length || selectedTemplateId.value === "automatic") ? 1 : 0));
 const templateSelected = computed(() => templateLoaded.value && Boolean(selectedTemplateId.value));
+
+// 展示层：默认模板永远排在最前（其余保持存储原序，不改存储）。
+const orderedTemplates = computed(() => orderTemplatesWithFirstDefault(
+  templateCollection.value.templates,
+  templateCollection.value.defaultId,
+));
+type TemplateListEntry = { type: "auto" } | { type: "saved"; item: StoredTemplate };
+const templateListEntries = computed<TemplateListEntry[]>(() => {
+  const saved = orderedTemplates.value;
+  const showAuto = !templateCollection.value.templates.length || selectedTemplateId.value === "automatic";
+  const entries: TemplateListEntry[] = [];
+  let cursor = 0;
+  if (saved.length && saved[0].id === templateCollection.value.defaultId) {
+    entries.push({ type: "saved", item: saved[0] }); // 默认已存模板置于全列表最上
+    cursor = 1;
+    if (showAuto) entries.push({ type: "auto" });
+  } else if (showAuto) {
+    entries.push({ type: "auto" });
+  }
+  for (; cursor < saved.length; cursor += 1) entries.push({ type: "saved", item: saved[cursor] });
+  return entries;
+});
 const dataSourceSearch = ref("");
 const copiedSourceId = ref("");
 const fieldDataSources = computed(() => printJob.value?.table.fields ?? []);
@@ -1933,45 +1955,46 @@ onBeforeUnmount(() => {
             <span class="sidebar-count">{{ visibleTemplateCount }} 个</span>
           </div>
           <div class="template-list">
-            <button
-              v-if="!templateCollection.templates.length || selectedTemplateId === 'automatic'"
-              class="template-item"
-              :class="{ 'template-item-active': selectedTemplateId === 'automatic' }"
-              :disabled="!templateLoaded"
-              @click="requestTemplateSelection('automatic')"
-            >
-              <span class="template-item-copy">
-                <strong>自动模板</strong>
-                <small>{{ templateFallback ? '只读回退' : '未保存' }}</small>
-              </span>
-            </button>
-            <div v-for="item in templateCollection.templates" :key="item.id" class="template-directory-row"
-              :class="{ 'template-directory-row-active': selectedTemplateId === item.id }">
-              <button class="template-item" :class="{ 'template-item-active': selectedTemplateId === item.id }"
-                :disabled="busy" @click="requestTemplateSelection(item.id)">
-                <span class="template-item-copy">
-                  <strong>{{ item.name }}</strong>
-                  <small>
-                    <span class="template-layout-label">{{ templateLayoutLabel(item.template) }}</span>
-                    <span v-if="item.id === templateCollection.defaultId" class="default-tag">默认</span>
-                  </small>
-                </span>
-              </button>
-              <div class="menu-anchor template-more-anchor">
-                <button class="template-more-button" type="button" aria-haspopup="menu"
-                  :aria-expanded="activeTemplateMenuId === item.id" :aria-label="`${item.name}的更多操作`"
-                  :disabled="busy" @click.stop="toggleTemplateMenu(item.id)">···</button>
-                <div v-if="activeTemplateMenuId === item.id" class="action-menu template-action-menu" role="menu">
-                  <button class="action-menu-item" role="menuitem" :disabled="busy"
-                    @click="requestDirectoryAction('rename', item)">重命名</button>
-                  <button v-if="item.id !== templateCollection.defaultId" class="action-menu-item" role="menuitem"
-                    :disabled="busy" @click="requestDirectoryAction('default', item)">设为默认模板</button>
-                  <button class="action-menu-item action-menu-danger" role="menuitem"
-                    :disabled="busy || (item.id === templateCollection.defaultId && templateCollection.templates.length > 1)"
-                    @click="requestDirectoryAction('remove', item)">删除模板</button>
+            <template v-for="entry in templateListEntries" :key="entry.type === 'saved' ? entry.item.id : 'automatic'">
+              <div v-if="entry.type === 'saved'" class="template-directory-row"
+                :class="{ 'template-directory-row-active': selectedTemplateId === entry.item.id }">
+                <button class="template-item" :class="{ 'template-item-active': selectedTemplateId === entry.item.id }"
+                  :disabled="busy" @click="requestTemplateSelection(entry.item.id)">
+                  <span class="template-item-copy">
+                    <strong>{{ entry.item.name }}</strong>
+                    <small>
+                      <span class="template-layout-label">{{ templateLayoutLabel(entry.item.template) }}</span>
+                      <span v-if="entry.item.id === templateCollection.defaultId" class="default-tag">默认</span>
+                    </small>
+                  </span>
+                </button>
+                <div class="menu-anchor template-more-anchor">
+                  <button class="template-more-button" type="button" aria-haspopup="menu"
+                    :aria-expanded="activeTemplateMenuId === entry.item.id" :aria-label="`${entry.item.name}的更多操作`"
+                    :disabled="busy" @click.stop="toggleTemplateMenu(entry.item.id)">···</button>
+                  <div v-if="activeTemplateMenuId === entry.item.id" class="action-menu template-action-menu" role="menu">
+                    <button class="action-menu-item" role="menuitem" :disabled="busy"
+                      @click="requestDirectoryAction('rename', entry.item)">重命名</button>
+                    <button v-if="entry.item.id !== templateCollection.defaultId" class="action-menu-item" role="menuitem"
+                      :disabled="busy" @click="requestDirectoryAction('default', entry.item)">设为默认模板</button>
+                    <button class="action-menu-item action-menu-danger" role="menuitem"
+                      :disabled="busy || (entry.item.id === templateCollection.defaultId && templateCollection.templates.length > 1)"
+                      @click="requestDirectoryAction('remove', entry.item)">删除模板</button>
+                  </div>
                 </div>
               </div>
-            </div>
+              <button v-else
+                class="template-item"
+                :class="{ 'template-item-active': selectedTemplateId === 'automatic' }"
+                :disabled="!templateLoaded"
+                @click="requestTemplateSelection('automatic')"
+              >
+                <span class="template-item-copy">
+                  <strong>自动模板</strong>
+                  <small>{{ templateFallback ? '只读回退' : '未保存' }}</small>
+                </span>
+              </button>
+            </template>
           </div>
           <div class="template-create menu-anchor">
             <button class="button button-secondary button-new-template" type="button" aria-haspopup="menu"
