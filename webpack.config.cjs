@@ -15,6 +15,7 @@ module.exports = {
   output: {
     path: path.resolve(projectRoot, "dist"),
     filename: "assets/[name].[contenthash:8].js",
+    chunkFilename: "assets/[name].[contenthash:8].js",
     clean: true,
     // 托管/上架要求产物资源使用相对路径引用
     publicPath: isDevelopment ? "auto" : "./",

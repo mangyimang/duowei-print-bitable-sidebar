@@ -45,12 +45,16 @@ export function shouldGuardUnsavedNavigation(dirty: boolean): boolean {
   return dirty;
 }
 
-export function contextDecisionCancelStatus(
+/**
+ * 取消「记录/上下文切换」决策后要提示的文案 code。
+ * 返回 code 而不是中文字面量，避免业务逻辑与文案耦合。
+ */
+export type ContextDecisionCancelCode = "warn.template.recordSwitched" | "warn.template.draftKept";
+
+export function contextDecisionCancelStatusCode(
   request: "current" | "batch" | "exit" | "records" | null,
-): string {
-  return request === null
-    ? "已保留当前模板草稿；宿主记录已切换，完成编辑后请重新读取"
-    : "已保留当前模板草稿";
+): ContextDecisionCancelCode {
+  return request === null ? "warn.template.recordSwitched" : "warn.template.draftKept";
 }
 
 /**

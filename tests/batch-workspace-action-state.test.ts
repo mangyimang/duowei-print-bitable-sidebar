@@ -5,6 +5,7 @@ import {
   createSinglePrintSession,
 } from "../src/core/batch-print-session.ts";
 import { getBatchWorkspaceActionState } from "../src/components/batch-workspace-action-state.ts";
+import { feedbackText } from "../src/core/feedback-copy.ts";
 
 function batchSession(recordIds: string[]) {
   const result = commitBatchPrintSession(createSinglePrintSession("host-record"), {
@@ -24,6 +25,7 @@ function workspaceState(overrides: Partial<Parameters<typeof getBatchWorkspaceAc
     templateLoaded: true,
     hasRenderedPages: true,
     session: batchSession(["0001", "0002", "0003"]),
+    canEdit: true,
     ...overrides,
   });
 }
@@ -62,4 +64,22 @@ test("CT-BATCH-07-WORKSPACE: a successful retry replaces count, labels and summa
   assert.deepEqual(nextState.summaries.map((item) => item.label), ["PO-0004", "PO-0005"]);
   assert.equal(nextState.printLabel, "打印 2 条");
   assert.equal(nextState.exportPdfLabel, "导出 2 条 PDF");
+});
+
+test("CT-PERMISSION-01: an editable base keeps output and the record picker available", () => {
+  const state = workspaceState();
+
+  assert.equal(state.outputDisabled, false);
+  assert.equal(state.recordPickerDisabled, false);
+  assert.equal(state.outputBlockReason, "");
+});
+
+test("CT-PERMISSION-02: a read-only base disables output and the record picker without dropping the batch", () => {
+  const state = workspaceState({ canEdit: false });
+
+  assert.equal(state.outputDisabled, true);
+  assert.equal(state.recordPickerDisabled, true);
+  assert.equal(state.outputBlockReason, feedbackText("hint.permission.readonly"));
+  assert.deepEqual(state.recordIds, ["0001", "0002", "0003"]);
+  assert.deepEqual(state.summaries.map((item) => item.label), ["PO-0001", "PO-0002", "PO-0003"]);
 });

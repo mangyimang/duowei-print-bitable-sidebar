@@ -34,6 +34,7 @@ import {
   type FeishuSelection,
 } from "./host/feishu-context.ts";
 import { loadPrintJob } from "./host/bitable-gateway.ts";
+import { canEditCurrentBase } from "./host/permission.ts";
 import { templateRepository } from "./host/template-storage.ts";
 import { isDetailLinkField, type PrintJob } from "./core/print-job.ts";
 import {
@@ -50,6 +51,9 @@ import {
 } from "./core/batch-print-session.ts";
 import { prepareBatchCandidate } from "./core/batch-candidate-transaction.ts";
 import { generateUuid } from "./core/uuid.ts";
+import { buildSidebarAuthorizationUrl, checkSidebarPermission, classifySidebarPermission, clearSidebarToken, getTrialRenewalMessage, pollSidebarToken,
+  readSidebarAuthCallbackMessage, readSidebarToken, saveSidebarToken, sidebarTokenStorageKey,
+  SidebarAuthorizationError } from "./host/sidebar-authorization.ts";
 import {
   createBatchRetryRequest,
   isBatchRetryRequestCurrent,
@@ -70,6 +74,15 @@ import {
   getBatchReadFailureFeedback,
 } from "./components/batch-read-feedback.ts";
 import { getBatchWorkspaceActionState } from "./components/batch-workspace-action-state.ts";
+import { composeStatusLine, createFeedbackGate, durationFor } from "./components/status-feedback.ts";
+import {
+  describeError,
+  feedbackText,
+  feedbackTone,
+  sanitizeForUser,
+  type FeedbackCode,
+  type FeedbackTone,
+} from "./core/feedback-copy.ts";
 import { normalizeTemplateName, orderTemplatesWithFirstDefault } from "./components/template-management.ts";
 import {
   DESIGNER_COMPONENT_GROUPS,
@@ -96,7 +109,7 @@ import {
 } from "./core/designer-selection.ts";
 import {
   canEnterTemplateEdit,
-  contextDecisionCancelStatus,
+  contextDecisionCancelStatusCode,
   EDITOR_PANELS,
   getTemplateDirtyState,
   getTemplateStatus,
@@ -111,6 +124,9 @@ import {
 } from "./core/workspace.ts";
 
 const designerRef = ref<DesignerElement | null>(null);
+// 保存后重建画布期间引擎先渲染一帧"裸 @__duowei_render_* 变量"再注入渲染值；
+// 该标志驱动画布遮罩，避免这帧中间态被用户看到。
+const canvasRebinding = ref(false);
 const previewSurfaceRef = ref<HTMLElement | null>(null);
 const previewAvailableWidth = ref(0);
 const selection = ref<FeishuSelection | null>(null);
@@ -149,16 +165,63 @@ const batchSession = ref<BatchPrintSession>(createSinglePrintSession(null));
 const renderedPages = ref<RenderedPrintJob | null>(null);
 const batchPreviewStale = ref(false);
 const status = ref("正在读取当前记录…");
+// 与 status 配对的语气；决定图标、停留时长与是否允许被后续进度覆盖
+const statusTone = ref<FeedbackTone>("progress");
 const error = ref("");
 const busy = ref(false);
+const pageUuid = ref("");
+const authState = ref<"checking" | "login" | "authorizing" | "error" | "entitlement" | "verified">("checking");
+const authReason = ref<"missing" | "expired">("missing");
+const authEntitlement = ref<"install" | "renew">("install");
+const trialRenewalMessage = ref<string | null>(null);
+const authError = ref("");
+const authErrorKind = ref<"general" | "permissions">("general");
+const authUrl = ref("");
+const customerServiceUrl = "https://applink.feishu.cn/client/helpdesk/open?id=6872956746953736193&extra=%7B%22channel%22%3A14%2C%22created_at%22%3A1625715355%2C%22human_service%22%3Atrue%2C%22scenario_id%22%3A6937961311145984004%2C%22signature%22%3A%22198e2b031c4a268017d1bd7cfd6e7a97584d2b7f%22%7D";
+const appManageUrl = "https://ldkj.feishu.cn/admin/appCenter/manage/cli_9feb186350fe900e";
+const authFrameRef = ref<HTMLIFrameElement | null>(null);
+const authInstallLinkRef = ref<HTMLAnchorElement | null>(null);
+const authLoginButtonRef = ref<HTMLButtonElement | null>(null);
+const authRetryButtonRef = ref<HTMLButtonElement | null>(null);
+const authPermissionContactRef = ref<HTMLAnchorElement | null>(null);
+const authCloseButtonRef = ref<HTMLButtonElement | null>(null);
+const authEntitlementContactRef = ref<HTMLAnchorElement | null>(null);
+const authEntitlementActionRef = ref<HTMLAnchorElement | null>(null);
+const trialRenewalCloseRef = ref<HTMLButtonElement | null>(null);
+const trialRenewalContactRef = ref<HTMLAnchorElement | null>(null);
+const trialRenewalActionRef = ref<HTMLAnchorElement | null>(null);
+const headerHelpRef = ref<HTMLAnchorElement | null>(null);
+let trialRenewalReturnFocus: HTMLElement | null = null;
+let authController: AbortController | null = null;
+let authRevision = 0;
+let authTenantKey: string | null = null;
+type AuthAttempt = {
+  uuid: string;
+  tenantKey: string;
+  revision: number;
+  controller: AbortController;
+  outcome: "pending" | "success" | "failure";
+  returned: boolean;
+  token: string | null;
+};
+let authAttempt: AuthAttempt | null = null;
+const savingTemplate = ref(false);
+const batchSavePreviewPending = ref(false);
+// 多维表格编辑权限（Base 级）：默认按可编辑放行，探测完成后才置灰，避免 host 抖动把插件锁死
+const canEditBase = ref(true);
 const activeTemplateMenuId = ref<string | null>(null);
 const newTemplateMenuOpen = ref(false);
 const statusToastVisible = ref(false);
+// 只读权限提示的文案；非空时以信息态上屏，不写 error 以免污染错误态语义
+const readOnlyNotice = ref("");
+const feedbackGate = createFeedbackGate();
 let contextRevision = 0;
 let candidateRender: Promise<RenderedPrintJob> | null = null;
 let statusToastTimer: ReturnType<typeof setTimeout> | undefined;
+let readOnlyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 let batchProjectionSyncTimer: ReturnType<typeof setTimeout> | undefined;
 let stopSelectionWatch: (() => void) | undefined;
+let stopPermissionWatch: (() => void) | undefined;
 let stopDataSourceTerminology: (() => void) | undefined;
 let stopDataSourceEditingLifecycle: (() => void) | undefined;
 let stopDesignerPrintInterception: (() => void) | undefined;
@@ -170,6 +233,21 @@ let resolveDesignerReady: (() => void) | undefined;
 let templateManagementReturnFocus: HTMLElement | null = null;
 let explicitLayeringMutation = false;
 const readyPromise = new Promise<void>((resolve) => { resolveDesignerReady = resolve; });
+/**
+ * 状态条的唯一写入口。
+ * 警告/错误上屏后会被 gate 锁住，随后的进度文案不会把它顶掉，
+ * 直到用户操作或提示自然收起（见 watch(status)）。
+ */
+function showStatus(text: string, tone: FeedbackTone = "info"): void {
+  if (!text.trim()) return;
+  if (!feedbackGate.accept(tone)) return;
+  statusTone.value = tone;
+  status.value = text;
+}
+
+function showCopy(code: FeedbackCode, params?: Record<string, string | number>): void {
+  showStatus(feedbackText(code, params), feedbackTone(code));
+}
 
 const editorPanelLabels: Record<EditorPanel, string> = {
   "data-sources": "数据源",
@@ -179,7 +257,7 @@ const editorPanelLabels: Record<EditorPanel, string> = {
 const templateStatusLabels: Record<TemplateStatus, string> = {
   automatic: "自动模板",
   saved: "已保存",
-  fallback: "只读回退",
+  fallback: "只读副本",
   unsaved: "有未保存修改",
 };
 
@@ -229,7 +307,12 @@ const batchWorkspaceActions = computed(() => getBatchWorkspaceActionState({
   templateLoaded: templateLoaded.value,
   hasRenderedPages: Boolean(renderedPages.value),
   session: batchSession.value,
+  canEdit: canEditBase.value,
 }));
+// 阅读权限下统一禁用「会写多维表格」的操作按钮；导航、查看、关闭类按钮不在此列
+const writeActionsDisabled = computed(() => busy.value || !canEditBase.value);
+// 置灰按钮的悬浮说明；可编辑时为 undefined，title 属性不渲染
+const writeActionsHint = computed(() => (canEditBase.value ? undefined : batchWorkspaceActions.value.outputBlockReason));
 const renderedLayout = computed<"default" | "continuous" | "labels">(() =>
   renderedPages.value?.layout === "labels"
     ? "labels"
@@ -292,11 +375,64 @@ watch(previewSurfaceRef, (surface, _, onCleanup) => {
     observer.disconnect();
   });
 });
-const hasFeedbackError = computed(() => Boolean(error.value || templateWarning.value || previewError.value));
-const showStatusFeedback = computed(() => busy.value
-  || hasFeedbackError.value
-  || showBatchRetry.value
-  || statusToastVisible.value);
+// 气泡内容：主行取结论、次行取原因，tone 决定图标与停留时长
+const statusFeedback = computed(() => composeStatusLine({
+  status: status.value,
+  statusTone: statusTone.value,
+  error: error.value,
+  templateWarning: templateWarning.value,
+  previewError: previewError.value,
+  readOnly: readOnlyNotice.value,
+  busy: busy.value,
+  retryVisible: showBatchRetry.value,
+  toastVisible: statusToastVisible.value,
+}));
+const showStatusFeedback = computed(() => statusFeedback.value.visible);
+const statusLineTone = computed(() => statusFeedback.value.tone);
+// 只有真错误用 role="alert"；权限与警告只是说明，用 role="status"
+const statusLineError = computed(() => statusLineTone.value === "error");
+// 空状态与弹窗的文案统一从 code 表取，模板里不再出现中文字面量
+const emptyPreviewCopy = computed(() => ({
+  title: previewError.value
+    ? feedbackText("empty.preview.failed")
+    : feedbackText("empty.preview.generating"),
+  hint: previewError.value
+    ? ""
+    : templateLoaded.value
+      ? feedbackText("empty.preview.paused")
+      : feedbackText("empty.preview.reading"),
+}));
+const templateManagementCopy = computed(() => {
+  const dialog = templateManagementDialog.value;
+  if (!dialog) return { title: "", body: "" };
+  return dialog.action === "rename"
+    ? { title: feedbackText("dialog.rename.title"), body: feedbackText("dialog.rename.body") }
+    : {
+        title: feedbackText("dialog.remove.title"),
+        body: feedbackText("dialog.remove.body", { name: dialog.item.name }),
+      };
+});
+const decisionCopy = computed(() => {
+  switch (decisionDialog.value) {
+    case "leave":
+      return {
+        title: feedbackText("dialog.unsaved.leave.title"),
+        body: feedbackText("dialog.unsaved.leave.body"),
+      };
+    case "reload":
+      return {
+        title: feedbackText("dialog.unsaved.reload.title"),
+        body: feedbackText("dialog.unsaved.reload.body"),
+      };
+    case "context":
+      return {
+        title: feedbackText("dialog.unsaved.context.title"),
+        body: feedbackText("dialog.unsaved.context.body"),
+      };
+    default:
+      return { title: "", body: "" };
+  }
+});
 const normalizedTemplateRename = computed(() => normalizeTemplateName(templateRenameInput.value));
 const templateManagementConfirmDisabled = computed(() => {
   if (busy.value || !templateManagementDialog.value) return true;
@@ -310,7 +446,9 @@ watch(status, () => {
   if (statusToastTimer) clearTimeout(statusToastTimer);
   statusToastTimer = setTimeout(() => {
     statusToastVisible.value = false;
-  }, 2600);
+    // 提示收起即解锁，避免一次错误永久挡住后续进度
+    feedbackGate.release();
+  }, durationFor(statusTone.value, status.value));
 });
 
 watch(selectedTemplateId, (templateId) => {
@@ -335,12 +473,83 @@ function toggleNewTemplateMenu() {
 }
 
 function handleGlobalPointerDown(event: PointerEvent) {
+  // 用户已经动手，先前上屏的警告/错误可以退场，允许新的提示接替
+  feedbackGate.release();
   const target = event.target;
   if (target instanceof Element && target.closest(".menu-anchor")) return;
   closeTransientMenus();
 }
 
 function handleGlobalKeydown(event: KeyboardEvent) {
+  if (authState.value === "verified" && trialRenewalMessage.value) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeTrialRenewalNotice();
+      return;
+    }
+    if (event.key === "Tab") {
+      const controls = [trialRenewalCloseRef.value, trialRenewalContactRef.value, trialRenewalActionRef.value]
+        .filter((control): control is HTMLButtonElement | HTMLAnchorElement => control !== null);
+      const activeIndex = controls.findIndex((control) => control === document.activeElement);
+      if (activeIndex < 0 || (event.shiftKey && activeIndex === 0)
+        || (!event.shiftKey && activeIndex === controls.length - 1)) {
+        event.preventDefault();
+        (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
+      }
+    }
+    return;
+  }
+  if (authState.value === "entitlement") {
+    if (event.key === "Tab") {
+      const first = authEntitlementContactRef.value;
+      const last = authEntitlementActionRef.value;
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !(active instanceof HTMLElement)
+        || !active.closest(".authorization-overlay"))) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && (active === last || !(active instanceof HTMLElement)
+        || !active.closest(".authorization-overlay"))) {
+        event.preventDefault();
+        first?.focus();
+      }
+    }
+    if (event.key === "Escape") event.stopImmediatePropagation();
+    return;
+  }
+  if (authState.value === "login" || authState.value === "error" || authState.value === "authorizing") {
+    if (event.key === "Tab") {
+      const active = document.activeElement;
+      const outside = !(active instanceof HTMLElement)
+        || !active.closest(".authorization-overlay, .authorization-frame-overlay");
+      if (authState.value === "login") {
+        if (event.shiftKey && (active === authInstallLinkRef.value || outside)) {
+          event.preventDefault();
+          authLoginButtonRef.value?.focus();
+        } else if (!event.shiftKey && (active === authLoginButtonRef.value || outside)) {
+          event.preventDefault();
+          authInstallLinkRef.value?.focus();
+        }
+      } else if (authState.value === "error" && authErrorKind.value === "permissions") {
+        const first = authPermissionContactRef.value;
+        const last = authRetryButtonRef.value;
+        if (event.shiftKey && (active === first || outside)) {
+          event.preventDefault();
+          last?.focus();
+        } else if (!event.shiftKey && (active === last || outside)) {
+          event.preventDefault();
+          first?.focus();
+        }
+      } else if (outside) {
+        event.preventDefault();
+        if (authState.value === "authorizing") authCloseButtonRef.value?.focus();
+        else authRetryButtonRef.value?.focus();
+      }
+    }
+    if (event.key === "Escape") event.stopImmediatePropagation();
+    return;
+  }
   if (event.key !== "Escape") return;
   if (templateManagementDialog.value && !busy.value) closeTemplateManagementDialog();
   else closeTransientMenus();
@@ -391,7 +600,7 @@ function invalidateContext() {
   batchSession.value = createSinglePrintSession(null);
   renderedPages.value = null;
   batchPreviewStale.value = false;
-  status.value = "当前记录已切换，请重新读取";
+  showCopy("status.load.recordSwitched");
 }
 
 async function assertCurrentContext(expected: FeishuSelection, revision: number) {
@@ -452,7 +661,8 @@ async function loadRecords(useBatchPicker = false) {
         selection.value = active;
         await assertCurrentContext(active, revision);
       } else {
-        status.value = "尚未选择打印记录，请点击「选择记录」";
+        // 侧边栏独有的「还没选过记录」入口，语义与主仓的「不是记录视图」不同，单独给拦截语气
+        showStatus("先点击「选择记录」，勾选要打印的记录", "warning");
         return;
       }
     }
@@ -461,7 +671,6 @@ async function loadRecords(useBatchPicker = false) {
     batchSession.value = createSinglePrintSession(active.recordId);
     selection.value = active;
     printJob.value = job;
-    status.value = "已加载 " + printJob.value.documents.length + " 条记录";
     await nextTick();
     await waitForDesignerReady();
     if (candidateRender) await candidateRender.catch(() => undefined);
@@ -469,8 +678,8 @@ async function loadRecords(useBatchPicker = false) {
     await loadTemplateAndPreview(job, active, revision);
   } catch (cause) {
     if (revision === contextRevision) {
-      error.value = cause instanceof Error ? cause.message : "读取飞书数据失败";
-      status.value = "加载失败";
+      error.value = sanitizeForUser(cause);
+      showCopy("error.load.failed");
     }
   } finally {
     if (revision === contextRevision) busy.value = false;
@@ -507,10 +716,7 @@ async function loadBatchCandidate(retryRequest?: BatchRetryRequest, preselectedI
         ? [...preselectedIds]
         : await selectRecordIds(active);
     if (!retryRequest) await assertCurrentContext(active, revision);
-    if (!ids.length) {
-      status.value = "未更改打印记录";
-      return;
-    }
+    if (!ids.length) return;
     if (!candidateRequest) {
       if (!selectedTemplateId.value) throw new Error("请先选择打印模板");
       candidateRequest = createBatchRetryRequest(active, selectedTemplateId.value, ids);
@@ -533,7 +739,7 @@ async function loadBatchCandidate(retryRequest?: BatchRetryRequest, preselectedI
         await bindPrintJob(designer, layout.effectiveTemplate, job);
         pending = renderPrintJobCandidate(
           designer, previous, job,
-          (current, total) => { status.value = `正在生成批次预览 ${current}/${total}`; },
+          (current, total) => { showStatus(`正在生成预览 ${current}/${total}`, "progress"); },
           () => revision === contextRevision,
         );
         candidateRender = pending;
@@ -571,7 +777,7 @@ async function loadBatchCandidate(retryRequest?: BatchRetryRequest, preselectedI
     previewError.value = "";
     batchRetryRequest.value = null;
     workspaceMode.value = "preview";
-    status.value = `已为当前模板保存 ${ids.length} 条记录，批次预览已生成`;
+    showCopy("status.batch.selectionSaved", { count: ids.length });
   } catch (cause) {
     if (revision === contextRevision) {
       if (designer && previous && previousDesignerTemplate) {
@@ -584,10 +790,13 @@ async function loadBatchCandidate(retryRequest?: BatchRetryRequest, preselectedI
       const feedback = getBatchReadFailureFeedback(cause);
       batchRetryAvailable.value = savingSelection || feedback.retryAvailable;
       batchRetryRequest.value = batchRetryAvailable.value ? candidateRequest : null;
-      error.value = savingSelection
-        ? `打印记录未保存：${cause instanceof Error ? cause.message : "飞书存储写入失败"}`
-        : feedback.error;
-      status.value = savingSelection ? "记录选择未保存，原预览已保留" : feedback.status;
+      if (savingSelection) {
+        error.value = describeError(cause, "飞书存储写入失败");
+        showCopy("warn.batch.selectionUnsaved");
+      } else {
+        error.value = feedback.error;
+        showStatus(feedback.status, feedback.tone);
+      }
     }
   } finally {
     if (candidateRender === pending) candidateRender = null;
@@ -654,7 +863,7 @@ async function exitBatchMode() {
     batchPreviewStale.value = false;
     previewError.value = "";
     workspaceMode.value = "preview";
-    status.value = "已清除当前模板保存的打印记录，返回当前记录";
+    showCopy("status.batch.selectionCleared");
   } catch (cause) {
     if (revision === contextRevision) {
       if (designer && previous && previousDesignerTemplate) {
@@ -664,8 +873,8 @@ async function exitBatchMode() {
           // Keep the committed batch preview as the visible fallback.
         }
       }
-      error.value = cause instanceof Error ? cause.message : "返回当前记录失败；原批次已保留";
-      status.value = "原批次已保留";
+      error.value = sanitizeForUser(cause);
+      showCopy("warn.batch.returnFailed");
     }
   } finally {
     if (candidateRender === pending) candidateRender = null;
@@ -739,18 +948,14 @@ async function loadTemplateAndPreview(
     templateDirty.value = false;
     captureTemplateBaseline();
     templateWarning.value = batchRestoreWarning
-      ? `保存的打印记录暂时无法恢复：${batchRestoreWarning}；模板仍可用于当前记录`
+      ? `保存的打印记录暂时读不到：${sanitizeForUser(batchRestoreWarning)}；模板仍可用于当前记录`
       : warning
-      ? `${warning}；原模板未覆盖，已改用自动模板并绑定真实数据`
+      ? `${sanitizeForUser(warning)}；原模板未覆盖，已改用自动模板`
       : "";
     renderedPages.value = null;
     previewHtml.value = "";
     if (warning) {
-      status.value = "已加载当前记录和动态数据源；旧模板暂不可保存";
-    } else {
-      status.value = stored
-        ? "已加载所选模板并绑定真实数据"
-        : "已自动生成模板并绑定真实数据";
+      showCopy("warn.template.legacyReadOnly");
     }
     previewHtml.value = "";
     previewError.value = "";
@@ -762,14 +967,14 @@ async function loadTemplateAndPreview(
       batchPreviewStale.value = false;
     } catch (cause) {
       if (revision !== contextRevision) return false;
-      previewError.value = cause instanceof Error ? cause.message : "打印预览生成失败";
-      status.value = "模板已加载，预览生成失败";
+      previewError.value = describeError(cause, "打印预览生成失败");
+      showCopy("status.preview.generateFailed");
     }
     return true;
   } catch (cause) {
     if (revision === contextRevision) {
-      error.value = cause instanceof Error ? cause.message : "打印模板加载失败";
-      status.value = "模板加载失败";
+      error.value = sanitizeForUser(cause);
+      showCopy("error.template.load");
     }
     return false;
   } finally {
@@ -842,18 +1047,18 @@ async function flushBatchProjectionSync(): Promise<boolean> {
     return synchronized;
   } catch (cause) {
     const syncError = cause instanceof Error ? cause : new Error("批量模板同步失败");
-    error.value = syncError.message;
-    status.value = "批量模板修改未同步，请撤销冲突修改后重试";
+    error.value = sanitizeForUser(syncError);
+    showCopy("warn.batch.conflict");
     throw syncError;
   }
 }
 
 function scheduleBatchProjectionSync() {
-  if (workspaceSurface.value !== "batch-edit") return;
+  if (workspaceSurface.value !== "batch-edit" || savingTemplate.value) return;
   if (batchProjectionSyncTimer) clearTimeout(batchProjectionSyncTimer);
   batchProjectionSyncTimer = setTimeout(() => {
     batchProjectionSyncTimer = undefined;
-    void flushBatchProjectionSync().catch(() => undefined);
+    if (!savingTemplate.value) void flushBatchProjectionSync().catch(() => undefined);
   }, 80);
 }
 
@@ -890,13 +1095,12 @@ async function refreshPreview(): Promise<boolean> {
     renderedPages.value = rendered;
     previewHtml.value = composeRenderedPrintPages(rendered);
     batchPreviewStale.value = false;
-    status.value = "打印预览已刷新";
     return true;
   } catch (cause) {
     if (revision === contextRevision) {
-      previewError.value = cause instanceof Error ? cause.message : "打印预览生成失败";
+      previewError.value = describeError(cause, "打印预览生成失败");
       previewHtml.value = "";
-      status.value = "预览失败";
+      showCopy("error.preview.refresh");
     }
     return false;
   } finally {
@@ -916,8 +1120,8 @@ function markDesignerReady() {
     stopDataSourceEditingLifecycle = installDataSourceEditingLifecycle(designerRef.value, {
       onChange: refreshTemplateDirtyState,
       onError: (cause) => {
-        error.value = cause.message;
-        status.value = "数据源内容未能同步";
+        error.value = sanitizeForUser(cause);
+        showCopy("warn.template.dataSyncFailed");
       },
     });
     stopDesignerTemplatePanelSuppression = installDesignerTemplatePanelSuppression(window);
@@ -930,8 +1134,8 @@ function markDesignerReady() {
 
 function handleDesignerLoadError(event: Event) {
   const cause = (event as CustomEvent<unknown>).detail;
-  error.value = cause instanceof Error ? cause.message : "打印设计器资源加载失败";
-  status.value = "打印设计器初始化失败，请检查网络后重开插件";
+  error.value = sanitizeForUser(cause);
+  showCopy("error.designer.load");
 }
 
 async function previewOutput() {
@@ -941,16 +1145,24 @@ async function previewOutput() {
 
 async function saveTemplate(options: { returnToPreview?: boolean; allowContextChange?: boolean } = {}): Promise<boolean> {
   if (!designerRef.value || !selection.value || !templateSaveAllowed.value
-    || (workspaceMode.value !== "edit" && !options.returnToPreview)) return false;
+    || busy.value || (workspaceMode.value !== "edit" && !options.returnToPreview)) return false;
   closeTransientMenus();
   const active = selection.value;
   const revision = contextRevision;
   const batchEditing = isBatchMode.value;
   busy.value = true;
+  savingTemplate.value = batchEditing;
   error.value = "";
+  if (batchEditing) showStatus("正在保存模板…", "progress");
   try {
     if (!options.allowContextChange) await assertCurrentContext(active, revision);
-    if (batchEditing) await flushBatchProjectionSync();
+    if (batchEditing) {
+      // 读取持久化快照时会调和批量投影；保存不必重新加载可见画布。
+      if (batchProjectionSyncTimer) {
+        clearTimeout(batchProjectionSyncTimer);
+        batchProjectionSyncTimer = undefined;
+      }
+    }
     const id = draftTemplateId.value ?? (selectedTemplateId.value === "automatic"
       ? generateUuid() : selectedTemplateId.value);
     if (!id) throw new Error("请先选择模板");
@@ -969,7 +1181,13 @@ async function saveTemplate(options: { returnToPreview?: boolean; allowContextCh
       const updated = await templateRepository.upsert(
         { baseId: active.baseId, tableId: active.tableId },
         persistentTemplate,
-        { id, name: currentTemplateName.value, expectedRevision: templateCollection.value.revision },
+        {
+          id, name: currentTemplateName.value, expectedRevision: templateCollection.value.revision,
+          // 带图片的模板分片多、批量保存耗时长，分批进度让「还在保存」可见，避免误判卡死。
+          onProgress: (done, total) => {
+            if (done < total) showStatus(`正在保存模板 ${done}/${total}`, "progress");
+          },
+        },
       );
       if (!options.allowContextChange) await assertCurrentContext(active, revision);
       return updated;
@@ -982,8 +1200,14 @@ async function saveTemplate(options: { returnToPreview?: boolean; allowContextCh
       const result = await commitBatchTemplateEdit({
         previousRendered: renderedPages.value,
         persist,
-        render: () => renderPrintJobPages(designerRef.value!, printJob.value!, undefined,
-          () => revision === contextRevision),
+        // 落库成功后先显示预览加载态，再在隐藏画布上逐条渲染。
+        render: async () => {
+          batchSavePreviewPending.value = true;
+          workspaceMode.value = "preview";
+          await nextTick();
+          return renderPrintJobPages(designerRef.value!, printJob.value!, undefined,
+            () => revision === contextRevision);
+        },
       });
       updated = result.saved;
       renderedBatch = result.rendered;
@@ -1001,34 +1225,64 @@ async function saveTemplate(options: { returnToPreview?: boolean; allowContextCh
     templateFallback.value = false;
     templateDirty.value = false;
     templateCreateError.value = "";
+    let canvasRebindFailed = false;
+    if (!batchEditing && printJob.value && designerRef.value) {
+      // 保存会把画布规范化（表格行转存为模板行、清掉运行时记录值）。用落库结果
+      // 重建一次画布，让"保存后看到的"与"重新打开看到的"保持一致，避免模板内容
+      // 实际已丢失却要等到下次重载才暴露。
+      canvasRebinding.value = true;
+      try {
+        const rebound = ensureBatchLayout(
+          saved.template,
+          getBatchLayoutMode(saved.template),
+          () => generateLabelTemplate(printJob.value!),
+          () => generateTemplate(printJob.value!),
+        ).effectiveTemplate;
+        // 先等遮罩上屏再 loadTemplateData，确保中间帧被遮住；绑定完成后再等一帧，
+        // 让 setVariables 注入的最终内容先渲染出来。
+        await nextTick();
+        await bindPrintJob(designerRef.value, rebound, printJob.value);
+        await nextTick();
+      } catch (cause) {
+        canvasRebindFailed = true;
+        const detail = describeError(cause, "编辑画布没能重新加载");
+        templateWarning.value = `模板已保存，但编辑画布未与存储同步：${detail}`;
+      } finally {
+        canvasRebinding.value = false;
+      }
+    }
     // The editor can keep a bound runtime projection after persistence. Compare
     // future edits with that same live projection, not the stored canonical data.
-    captureTemplateBaseline();
-    status.value = "模板已保存（未写入当前记录值）";
+    // 画布重建失败时以落库模板为基线，让画布差异显示为未保存修改。
+    captureTemplateBaseline(canvasRebindFailed ? saved.template : undefined);
+    showCopy("status.save.saved");
     if (batchEditing && renderFailure) {
       batchPreviewStale.value = true;
-      error.value = `模板已保存，但批量预览刷新失败：${renderFailure.message}`;
-      status.value = "模板已保存，原批量预览仍保留；请重试刷新";
+      error.value = sanitizeForUser(renderFailure);
+      showCopy("status.save.previewStale");
       return false;
     }
     if (renderedBatch) {
+      const nextPreviewHtml = composeRenderedPrintPages(renderedBatch);
       renderedPages.value = renderedBatch;
-      previewHtml.value = composeRenderedPrintPages(renderedBatch);
+      previewHtml.value = nextPreviewHtml;
       previewError.value = "";
       batchPreviewStale.value = false;
       workspaceMode.value = "preview";
-      status.value = `模板已保存，已按 ${batchSession.value.committedRecordIds.length} 条记录刷新批量预览`;
+      showCopy("status.save.batchRefreshed", { count: batchSession.value.committedRecordIds.length });
     } else if (options.returnToPreview) {
       workspaceMode.value = "preview";
     }
     return true;
   } catch (cause) {
     if (revision === contextRevision) {
-      error.value = cause instanceof Error ? cause.message : "打印模板保存失败";
-      status.value = "模板未保存";
+      error.value = sanitizeForUser(cause);
+      showCopy("status.save.failed");
     }
     return false;
   } finally {
+    batchSavePreviewPending.value = false;
+    savingTemplate.value = false;
     busy.value = false;
   }
 }
@@ -1058,7 +1312,7 @@ async function createTemplate(
   try {
     if (exitsOwnedBatch) {
       const currentIds = getCurrentRecordIds(active);
-      if (!currentIds.length) throw new Error("当前宿主记录不可用；原批次已保留");
+      if (!currentIds.length) throw new Error("当前记录不可用；原批次已保留");
       job = await loadPrintJob(active, currentIds);
       await assertCurrentContext(active, revision);
     }
@@ -1103,13 +1357,16 @@ async function createTemplate(
     captureTemplateBaseline();
     workspaceMode.value = "edit";
     activeEditorPanel.value = "data-sources";
-    const createdStatus = kind === "blank" ? "已创建未保存空白模板草稿" : "已创建未保存自动模板草稿";
-    status.value = exitsOwnedBatch ? `已退出原模板批量；${createdStatus}` : createdStatus;
+    const createdCopy = kind === "blank"
+      ? "status.template.createDraftBlank"
+      : "status.template.createDraftAuto";
+    if (exitsOwnedBatch) showCopy("status.template.createdFromBatch", { result: feedbackText(createdCopy) });
+    else showCopy(createdCopy);
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : "新模板创建失败";
-    error.value = message;
-    templateCreateError.value = message;
-    status.value = "新模板创建失败";
+    const reason = sanitizeForUser(cause);
+    error.value = reason;
+    templateCreateError.value = reason;
+    showCopy("error.template.create");
   } finally {
     busy.value = false;
   }
@@ -1118,13 +1375,13 @@ async function createTemplate(
 async function changeBatchLayout(mode: BatchLayoutMode) {
   if (!isBatchMode.value || !designerRef.value || !printJob.value || !selection.value) return;
   if (!storedTemplate.value || selectedTemplateId.value === "automatic" || draftTemplateId.value) {
-    status.value = "请先保存当前模板，再设置批量排版";
+    showCopy("warn.template.saveFirst");
     return;
   }
   if (mode === currentBatchLayout.value) return;
   if (busy.value) return;
   if (workspaceMode.value === "edit" && refreshTemplateDirtyState()) {
-    status.value = "请先保存当前模板修改，再切换批量排版";
+    showCopy("warn.template.saveFirstForSwitch");
     return;
   }
 
@@ -1165,15 +1422,16 @@ async function changeBatchLayout(mode: BatchLayoutMode) {
       prepareEditableProjection: wasEditing
         ? () => bindBatchEditProjection(designer, candidate.effectiveTemplate, job, mode)
         : undefined,
-      persistCandidate: () => templateRepository.upsert(
-        { baseId: active.baseId, tableId: active.tableId },
-        candidate.persistentTemplate,
-        {
-          id: previous.id,
-          name: previous.name,
-          expectedRevision: templateCollection.value.revision,
-        },
-      ),
+      persistCandidate: async () =>
+        templateRepository.upsert(
+          { baseId: active.baseId, tableId: active.tableId },
+          candidate.persistentTemplate,
+          {
+            id: previous.id,
+            name: previous.name,
+            expectedRevision: templateCollection.value.revision,
+          },
+        ),
       restoreCommitted: async () => {
         if (revision !== contextRevision) return;
         await bindPrintJob(designer, previousLayout.effectiveTemplate, job);
@@ -1197,10 +1455,12 @@ async function changeBatchLayout(mode: BatchLayoutMode) {
       captureTemplateBaseline();
       templateDirty.value = false;
     }
-    status.value = `已将当前模板切换为${BATCH_LAYOUT_OPTIONS.find((item) => item.kind === mode)?.label}`;
+    showCopy("status.template.layoutChanged", {
+      layout: BATCH_LAYOUT_OPTIONS.find((item) => item.kind === mode)?.label ?? "默认排版",
+    });
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量排版切换失败";
-    status.value = "排版未切换，原模板和批量预览已保留";
+    error.value = sanitizeForUser(cause);
+    showCopy("warn.template.layoutUnchanged");
   } finally {
     if (revision === contextRevision) busy.value = false;
   }
@@ -1241,7 +1501,7 @@ async function selectTemplate(id: string): Promise<boolean> {
     }
     if (!savedIds.length && batchSession.value.mode === "batch") {
       const currentIds = getCurrentRecordIds(active);
-      if (!currentIds.length) throw new Error("当前宿主记录不可用；原批次已保留");
+      if (!currentIds.length) throw new Error("当前记录不可用；原批次已保留");
       job = await loadPrintJob(active, currentIds);
       await assertCurrentContext(active, revision);
     }
@@ -1297,21 +1557,19 @@ async function selectTemplate(id: string): Promise<boolean> {
     templateDirty.value = false;
     captureTemplateBaseline();
     templateWarning.value = restoreWarning
-      ? `当前模板保存的打印记录暂时不可用：${restoreWarning}；已显示当前记录`
+      ? `当前模板保存的打印记录暂时读不到：${sanitizeForUser(restoreWarning)}；已显示当前记录`
       : "";
     renderedPages.value = candidate.rendered;
     previewHtml.value = composeRenderedPrintPages(candidate.rendered);
     batchPreviewStale.value = false;
-    status.value = restoreWarning
-      ? "已切换模板；保存的打印记录暂时不可用"
-      : isBatchMode.value
-      ? `已恢复当前模板保存的 ${batchSession.value.committedRecordIds.length} 条记录`
-      : "已切换模板并刷新当前记录预览";
+    if (restoreWarning) {
+      showCopy("warn.template.recordsUnavailable");
+    }
     return true;
   } catch (cause) {
     if (revision === contextRevision) {
-      error.value = cause instanceof Error ? cause.message : "模板切换失败";
-      status.value = "模板未切换，原预览已保留";
+      error.value = sanitizeForUser(cause);
+      showCopy("warn.template.switchFailed");
     }
     return false;
   } finally {
@@ -1342,13 +1600,12 @@ async function updateDirectory(
         : await templateRepository.setDefault(context, item.id, expected);
     await assertCurrentContext(active, revision);
     templateCollection.value = updated;
-    status.value = action === "rename" ? "模板已重命名" : action === "remove" ? "模板已删除" : "默认模板已更新";
     if (action === "remove" && selectedTemplateId.value === item.id) {
       nextSelection = updated.defaultId ?? "automatic";
     }
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "模板目录操作失败";
-    status.value = "模板目录未更新";
+    error.value = sanitizeForUser(cause);
+    showCopy("error.directory.update");
     return false;
   } finally {
     busy.value = false;
@@ -1385,7 +1642,7 @@ function requestTemplateSelection(id: string) {
   if (shouldGuardUnsavedNavigation(refreshTemplateDirtyState())) {
     pendingPreviewTemplateId.value = id;
     decisionDialog.value = "leave";
-    status.value = "切换模板前，请先处理未保存的模板修改";
+    showCopy("warn.template.unsavedBeforeSwitch");
     return;
   }
   void selectTemplate(id);
@@ -1433,14 +1690,14 @@ async function confirmTemplateManagement() {
 
 async function enterEditMode() {
   if (isBatchMode.value && !renderedPages.value) {
-    status.value = "请先等待批量预览生成完成";
+    showCopy("warn.batch.previewPending");
     return;
   }
   if (!canEnterTemplateEdit({
     templateLoaded: templateLoaded.value,
     templateSelected: templateSelected.value,
   })) {
-    status.value = "请先在模板目录中选择模板";
+    showCopy("warn.template.noneSelected");
     return;
   }
   closeTransientMenus();
@@ -1471,17 +1728,14 @@ async function enterEditMode() {
     await nextTick();
     window.dispatchEvent(new Event("designer:close-properties-panel"));
     captureTemplateBaseline();
-    status.value = isBatchMode.value
-      ? `已加载 ${job.documents.length} 条记录`
-      : "已进入编辑模式";
   } catch (cause) {
     try {
       await bindPrintJob(designer, getPersistentTemplateData(designer), job);
     } catch {
       // The committed preview remains visible even if the hidden designer cannot be restored.
     }
-    error.value = cause instanceof Error ? cause.message : "模板编辑画布加载失败";
-    status.value = "仍保留当前打印预览";
+    error.value = sanitizeForUser(cause);
+    showCopy("warn.edit.failed");
   } finally {
     if (revision === contextRevision) busy.value = false;
   }
@@ -1540,13 +1794,11 @@ async function restoreBatchEditBaseline(): Promise<boolean> {
       batchPreviewStale.value = false;
     }
     workspaceMode.value = "preview";
-    status.value = "已放弃修改并返回原批量预览";
+    showCopy("status.edit.discarded");
     return true;
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "无法恢复保存前的批量模板";
-    status.value = baselineRestored
-      ? "修改已放弃，原批量预览仍保留；请重试刷新"
-      : "模板草稿仍保留";
+    error.value = sanitizeForUser(cause);
+    showCopy(baselineRestored ? "warn.edit.discardedStale" : "warn.template.draftKept");
     return false;
   } finally {
     busy.value = false;
@@ -1572,11 +1824,13 @@ async function refreshStaleBatchPreview(): Promise<boolean> {
     previewError.value = "";
     batchPreviewStale.value = false;
     workspaceMode.value = "preview";
-    status.value = `已按 ${batchSession.value.committedRecordIds.length} 条记录刷新批量预览`;
+    showCopy("status.preview.batchRefreshed", {
+      count: batchSession.value.committedRecordIds.length,
+    });
     return true;
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "批量预览刷新失败";
-    status.value = "原批量预览仍保留；请继续编辑或重试";
+    error.value = sanitizeForUser(cause);
+    showCopy("warn.preview.kept");
     return false;
   } finally {
     busy.value = false;
@@ -1599,7 +1853,6 @@ function requestPreviewMode() {
       return;
     }
     workspaceMode.value = "preview";
-    status.value = "已返回批量预览";
     return;
   }
   void applyPreviewMode();
@@ -1627,7 +1880,7 @@ function requestTemplateReload() {
  */
 async function chooseRecords() {
   if (busy.value) {
-    status.value = "正在处理中，请稍候再选择记录";
+    showCopy("hint.busy");
     return;
   }
   if (shouldGuardUnsavedNavigation(refreshTemplateDirtyState())) {
@@ -1644,13 +1897,12 @@ async function chooseRecords() {
     ids = await selectRecordIds(active);
   } catch (cause) {
     busy.value = false;
-    error.value = cause instanceof Error ? cause.message : "选择记录失败";
-    status.value = "选择记录未完成";
+    error.value = sanitizeForUser(cause);
+    showCopy("error.batch.readFailed");
     return;
   }
   if (!ids.length) {
     busy.value = false;
-    status.value = isBatchMode.value ? "未更改打印记录，原批次已保留" : "未选择记录，保持原状态";
     return;
   }
   if (ids.length === 1) {
@@ -1674,8 +1926,6 @@ async function chooseRecords() {
     await loadRecords(false);
     if (printJob.value && templateLoaded.value && selectedTemplateId.value) {
       await loadBatchCandidate(undefined, ids);
-    } else {
-      status.value = "已加载首条记录；模板就绪后请重新选择批量记录";
     }
   })();
 }
@@ -1689,14 +1939,188 @@ function requestExitBatch() {
   }
   void exitBatchMode();
 }
+function cancelAuthorization() {
+  authRevision += 1;
+  authController?.abort();
+  authController = null;
+  authAttempt = null;
+}
 
+function closeTrialRenewalNotice() {
+  const returnFocus = trialRenewalReturnFocus;
+  trialRenewalReturnFocus = null;
+  trialRenewalMessage.value = null;
+  void nextTick(() => {
+    if (returnFocus?.isConnected) returnFocus.focus();
+    else headerHelpRef.value?.focus();
+  });
+}
+
+async function verifySidebarToken(token: string, tenantKey: string, revision: number, signal: AbortSignal) {
+  try {
+    const permission = await checkSidebarPermission(token, signal);
+    if (revision !== authRevision || signal.aborted) return;
+    authUrl.value = "";
+    authError.value = "";
+    const entitlement = classifySidebarPermission(permission);
+    if (entitlement === "allowed") {
+      trialRenewalMessage.value = getTrialRenewalMessage(permission);
+      authState.value = "verified";
+    }
+    else {
+      trialRenewalMessage.value = null;
+      authEntitlement.value = entitlement;
+      authState.value = "entitlement";
+    }
+  } catch (cause) {
+    if (revision !== authRevision || signal.aborted) return;
+    authUrl.value = "";
+    if (cause instanceof SidebarAuthorizationError && cause.code === 99991663) {
+      clearSidebarToken(window.localStorage, tenantKey);
+      authReason.value = "expired";
+      authError.value = "";
+      authErrorKind.value = "general";
+      authState.value = "login";
+      return;
+    }
+    authError.value = "权限校验失败，请稍后重试";
+    authErrorKind.value = "permissions";
+    authState.value = "error";
+  }
+}
+
+async function checkStoredSidebarToken() {
+  cancelAuthorization();
+  authTenantKey = null;
+  authState.value = "checking";
+  trialRenewalMessage.value = null;
+  authError.value = "";
+  authErrorKind.value = "general";
+  const controller = new AbortController();
+  authController = controller;
+  const revision = authRevision;
+  try {
+    const tenantKey = await bitable.bridge.getTenantKey();
+    if (revision !== authRevision || controller.signal.aborted) return;
+    sidebarTokenStorageKey(tenantKey);
+    authTenantKey = tenantKey;
+    const token = readSidebarToken(window.localStorage, tenantKey);
+    if (!token) {
+      authReason.value = "missing";
+      authState.value = "login";
+      return;
+    }
+    await verifySidebarToken(token, tenantKey, revision, controller.signal);
+  } catch {
+    if (revision !== authRevision || controller.signal.aborted) return;
+    authError.value = "无法获取租户信息，请重试";
+    authErrorKind.value = "general";
+    authState.value = "error";
+  }
+}
+
+function reloadCurrentPage() {
+  window.location.reload();
+}
+
+function closeFeishuLogin() {
+  cancelAuthorization();
+  authUrl.value = "";
+  authState.value = "login";
+}
+
+function handleAuthorizationMessage(event: MessageEvent) {
+  const attempt = authAttempt;
+  if (!attempt || authState.value !== "authorizing" || attempt.revision !== authRevision) return;
+  const message = readSidebarAuthCallbackMessage(event, authFrameRef.value?.contentWindow ?? null, attempt.uuid);
+  if (!message) return;
+  if (message.phase === "status") {
+    if (message.outcome === "failure") {
+      attempt.outcome = "failure";
+      attempt.controller.abort();
+      if (attempt.token) {
+        clearSidebarToken(window.localStorage, attempt.tenantKey);
+        attempt.token = null;
+      }
+    } else if (message.outcome === "success") {
+      attempt.outcome = "success";
+    }
+    return;
+  }
+  if (message.outcome !== "success" || attempt.outcome === "failure") {
+    closeFeishuLogin();
+    if (message.outcome === "failure") authError.value = "授权失败，请重新登录";
+    return;
+  }
+  attempt.outcome = "success";
+  attempt.returned = true;
+  authUrl.value = "";
+  authState.value = "checking";
+  if (attempt.token) void verifySidebarToken(attempt.token, attempt.tenantKey, attempt.revision, attempt.controller.signal);
+}
+
+watch(trialRenewalMessage, async (message) => {
+  if (!message) return;
+  const active = document.activeElement;
+  trialRenewalReturnFocus = active instanceof HTMLElement
+    && !active.closest(".authorization-overlay, .authorization-frame-overlay") ? active : null;
+  await nextTick();
+  trialRenewalCloseRef.value?.focus();
+});
+
+watch(authState, async (state) => {
+  await nextTick();
+  if (state === "login") authLoginButtonRef.value?.focus();
+  if (state === "error") {
+    if (authErrorKind.value === "permissions") authPermissionContactRef.value?.focus();
+    else authRetryButtonRef.value?.focus();
+  }
+  if (state === "authorizing") authCloseButtonRef.value?.focus();
+  if (state === "entitlement") authEntitlementContactRef.value?.focus();
+});
+
+function feishuLogin() {
+  if (authState.value === "authorizing") return;
+  const tenantKey = authTenantKey;
+  if (!tenantKey) {
+    authError.value = "无法获取租户信息，请重试";
+    authState.value = "error";
+    return;
+  }
+  cancelAuthorization();
+  const uuid = generateUuid();
+  const controller = new AbortController();
+  authController = controller;
+  const revision = authRevision;
+  const attempt: AuthAttempt = { uuid, tenantKey, revision, controller, outcome: "pending", returned: false, token: null };
+  authAttempt = attempt;
+  authError.value = "";
+  authUrl.value = buildSidebarAuthorizationUrl(uuid);
+  authState.value = "authorizing";
+  void (async () => {
+    try {
+      const token = await pollSidebarToken(uuid, controller.signal);
+      if (revision !== authRevision || controller.signal.aborted) return;
+      saveSidebarToken(window.localStorage, attempt.tenantKey, token);
+      attempt.token = token;
+      if (attempt.returned && attempt.outcome === "success") {
+        await verifySidebarToken(token, attempt.tenantKey, revision, controller.signal);
+      }
+    } catch (cause) {
+      if (revision !== authRevision || controller.signal.aborted) return;
+      authUrl.value = "";
+      authError.value = cause instanceof SidebarAuthorizationError ? cause.message : "获取登录结果失败，请重新登录";
+      authState.value = "login";
+    }
+  })();
+}
 async function resolveDecision(decision: "save" | "discard" | "cancel") {
   const action = decisionDialog.value;
   decisionDialog.value = null;
   if (!action || decision === "cancel") {
     if (decision === "cancel") {
       if (action === "context") {
-        status.value = contextDecisionCancelStatus(pendingLoadRequest.value);
+        showCopy(contextDecisionCancelStatusCode(pendingLoadRequest.value));
       }
       pendingContext.value = null;
       pendingLoadRequest.value = null;
@@ -1787,10 +2211,12 @@ async function copyDataSource(source: { id: string; label: string }) {
     copiedSourceId.value = source.id;
     window.setTimeout(() => { if (copiedSourceId.value === source.id) copiedSourceId.value = ""; }, 1800);
     if (designerRef.value) rememberCopiedDataSource(designerRef.value, payload);
-    status.value = source.id.includes(".__duowei_column_") ? `已复制“${source.label}”，请双击表格数据行的单元格后粘贴` : `已复制“${source.label}”，请选中文本组件后粘贴`;
+    showCopy(source.id.includes(".__duowei_column_")
+      ? "status.source.copiedCell"
+      : "status.source.copiedText", { name: source.label });
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "数据源复制失败";
-    status.value = "数据源复制失败";
+    error.value = sanitizeForUser(cause);
+    showCopy("error.source.copy");
   }
 }
 
@@ -1815,11 +2241,11 @@ async function printOutput() {
     }
     await printRenderedPages(rendered!);
     await assertCurrentContext(active, revision);
-    status.value = "已发起浏览器打印流程，请在打印对话框确认或取消";
+    showCopy("status.output.printStarted");
   } catch (cause) {
     if (revision === contextRevision) {
-      error.value = cause instanceof Error ? cause.message : "浏览器打印失败";
-      status.value = "打印流程未完成";
+      error.value = sanitizeForUser(cause);
+      showCopy("warn.output.printIncomplete");
     }
   } finally {
     busy.value = false;
@@ -1843,25 +2269,77 @@ async function exportPdf() {
     const size = result.bytes >= 1024
       ? `${(result.bytes / 1024).toFixed(1)} KB`
       : `${result.bytes} B`;
-    const paper = result.pageSizes?.length === result.pages
-      ? result.pageSizes.every((page) => page.width === result.pageSizes![0].width
-        && page.height === result.pageSizes![0].height)
-        ? `；纸张 ${result.pageSizes[0].width.toFixed(1)}×${result.pageSizes[0].height.toFixed(1)} pt`
-        : "；纸张尺寸多种"
-      : "";
-    status.value = `PDF 已生成：${result.pages} 页，${size}${paper}；已提交浏览器下载`;
+    // 纸张 pt 与小数尺寸属于工程信息，对办公人员无意义，气泡只报页数与体积
+    showCopy("status.output.pdfReady", { pages: result.pages, size });
   } catch (cause) {
     if (revision === contextRevision) {
-      error.value = cause instanceof Error ? cause.message : "PDF 导出失败";
-      status.value = "PDF 导出未完成";
+      error.value = sanitizeForUser(cause);
+      showCopy("warn.output.pdfIncomplete");
     }
   } finally {
     busy.value = false;
   }
 }
 
+const readOnlyToast = feedbackText("status.permission.readonly");
+let firstLoadDone = false;
+let readOnlyToastPending = false;
+
+/** 提示要等首屏加载的空档过去再写，否则会被加载过程中的状态文案覆盖 */
+function flushReadOnlyToast() {
+  if (!readOnlyToastPending || !firstLoadDone) return;
+  readOnlyToastPending = false;
+  // 权限说明不是故障：信息态上屏，并单独计时收起，不占用 error 通道
+  readOnlyNotice.value = readOnlyToast;
+  showStatus(readOnlyToast, "info");
+  if (readOnlyNoticeTimer) clearTimeout(readOnlyNoticeTimer);
+  readOnlyNoticeTimer = setTimeout(() => {
+    readOnlyNotice.value = "";
+  }, durationFor("info", readOnlyToast));
+}
+
+/**
+ * 引擎 stitchImages 把 `img.onerror` 的事件对象直接当作 Promise 拒绝原因抛出，这类 reason 是
+ * DOM Event、没有 stack：dev 下会被 webpack-dev-server 当成未知异常弹全屏浮层，生产下则是一条
+ * 无人处理的 unhandledrejection（导出静默失败）。这里在捕获阶段兜住「资源加载失败」这一类，
+ * 阻止浮层与浏览器默认报错并翻译成可读提示；普通 Error 异常不拦截，仍按原样暴露。
+ */
+const STITCHED_IMAGE_ERROR_PREFIX = "[duowei] print page image failed to load";
+function rejectedResourceSource(reason: unknown): string | null {
+  if (reason instanceof Event && reason.type === "error") {
+    const target = reason.target;
+    return target instanceof HTMLImageElement ? target.currentSrc || target.src : "";
+  }
+  if (reason instanceof Error && reason.message.startsWith(STITCHED_IMAGE_ERROR_PREFIX)) {
+    return reason.message.slice(STITCHED_IMAGE_ERROR_PREFIX.length).replace(/^:\s*/, "");
+  }
+  return null;
+}
+
+function handleUnhandledResourceRejection(event: PromiseRejectionEvent) {
+  const source = rejectedResourceSource(event.reason);
+  if (source === null) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  console.warn("[多维打印] 图片资源加载失败，对应位置留空：", source || "unknown");
+  // 「按空白输出」是实现视角的说法，办公人员只需要知道图片没出来、版式不受影响
+  showStatus("图片加载失败，对应位置留空", "warning");
+}
+
+/** 探测编辑权限；只读时由 writeActionsDisabled 与 batch-workspace-action-state 统一置灰，并提示一次 */
+async function refreshEditPermission() {
+  const editable = await canEditCurrentBase();
+  canEditBase.value = editable;
+  readOnlyToastPending = !editable;
+  flushReadOnlyToast();
+}
+
 onMounted(() => {
+  pageUuid.value = generateUuid();
+  void checkStoredSidebarToken();
+  window.addEventListener("message", handleAuthorizationMessage);
   window.addEventListener("duowei-print:designer-load-error", handleDesignerLoadError);
+  window.addEventListener("unhandledrejection", handleUnhandledResourceRejection, true);
   document.addEventListener("pointerdown", handleGlobalPointerDown);
   document.addEventListener("keydown", handleGlobalKeydown);
     document.addEventListener("click", handleDocumentCapture, true);
@@ -1890,23 +2368,35 @@ onMounted(() => {
         : null;
       pendingLoadRequest.value = null;
       decisionDialog.value = "context";
-      status.value = "当前记录已切换，请先处理未保存的模板修改";
+      showCopy("warn.template.recordSwitchedDirty");
       return;
     }
     invalidateContext();
     void loadRecords(false);
   });
-  void loadRecords(false);
+  void refreshEditPermission();
+  stopPermissionWatch = bitable.base.onPermissionChange(() => {
+    void refreshEditPermission();
+  });
+  void loadRecords(false).finally(() => {
+    firstLoadDone = true;
+    flushReadOnlyToast();
+  });
 });
 
 onBeforeUnmount(() => {
+  cancelAuthorization();
+  window.removeEventListener("message", handleAuthorizationMessage);
   window.removeEventListener("duowei-print:designer-load-error", handleDesignerLoadError);
+  window.removeEventListener("unhandledrejection", handleUnhandledResourceRejection, true);
   document.removeEventListener("pointerdown", handleGlobalPointerDown);
   document.removeEventListener("keydown", handleGlobalKeydown);
   document.removeEventListener("click", handleDocumentCapture, true);
   if (statusToastTimer) clearTimeout(statusToastTimer);
+  if (readOnlyNoticeTimer) clearTimeout(readOnlyNoticeTimer);
   if (batchProjectionSyncTimer) clearTimeout(batchProjectionSyncTimer);
   stopSelectionWatch?.();
+  stopPermissionWatch?.();
   stopDataSourceTerminology?.();
   stopDataSourceEditingLifecycle?.();
   stopDesignerDirtyTracking?.();
@@ -1919,35 +2409,45 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="app-shell" :class="`surface-${workspaceSurface}`">
-    <header class="app-header">
+    <header class="app-header" :inert="authState !== 'verified' || !!trialRenewalMessage">
       <div class="brand-block" aria-label="多维打印">
         <span class="brand-mark" aria-hidden="true">印</span>
         <h1>多维打印</h1>
       </div>
+      <nav class="header-links" aria-label="帮助">
+        <a ref="headerHelpRef" class="button button-secondary header-link" href="https://ldkj.feishu.cn/docx/GEvudGpzioPbxtxfUxccm1spn7d"
+          target="_blank" rel="noopener noreferrer">操作手册</a>
+        <a class="button button-secondary header-link" :href="customerServiceUrl"
+          target="_blank" rel="noopener noreferrer">联系客服</a>
+      </nav>
     </header>
 
-    <div v-if="showStatusFeedback" class="status-line" :class="{ 'status-line-error': hasFeedbackError, 'status-line-loading': busy && !hasFeedbackError }"
-      :role="hasFeedbackError ? 'alert' : 'status'" aria-live="polite">
+    <div v-if="showStatusFeedback" class="status-line" :class="`status-line-${statusLineTone}`" :inert="authState !== 'verified' || !!trialRenewalMessage"
+      :role="statusLineError ? 'alert' : 'status'" aria-live="polite">
       <svg class="status-indicator" viewBox="0 0 20 20" aria-hidden="true">
-        <template v-if="hasFeedbackError">
+        <template v-if="statusLineTone === 'error' || statusLineTone === 'warning'">
           <circle cx="10" cy="10" r="9" fill="currentColor" />
           <path d="M10 5.5v5M10 14v.1" stroke="white" stroke-width="1.8" stroke-linecap="round" />
         </template>
-        <circle v-else-if="busy" cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="34 14" />
+        <circle v-else-if="statusLineTone === 'progress'" cx="10" cy="10" r="7.5" fill="none"
+          stroke="currentColor" stroke-width="2" stroke-dasharray="34 14" />
+        <template v-else-if="statusLineTone === 'info'">
+          <circle cx="10" cy="10" r="9" fill="currentColor" />
+          <path d="M10 9.2v4.9" stroke="white" stroke-width="1.8" stroke-linecap="round" />
+          <circle cx="10" cy="6.3" r="1.1" fill="white" />
+        </template>
         <template v-else>
           <circle cx="10" cy="10" r="9" fill="currentColor" />
           <path d="m6 10 2.5 2.5L14 7" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
         </template>
       </svg>
-      <span>{{ status }}</span>
-      <span v-if="templateWarning">模板：{{ templateWarning }}</span>
-      <span v-if="previewError">预览：{{ previewError }}</span>
-      <span v-if="error">{{ error }}</span>
+      <span v-if="statusFeedback.primary" class="status-primary">{{ statusFeedback.primary }}</span>
+      <span v-if="statusFeedback.detail" class="status-detail">{{ statusFeedback.detail }}</span>
       <button v-if="showBatchRetry" class="status-retry-button" type="button"
         @click="retryBatchCandidate">重试批量读取</button>
     </div>
 
-    <section class="workspace" :class="`workspace-${workspaceMode}`">
+    <section class="workspace" :class="`workspace-${workspaceMode}`" :inert="authState !== 'verified' || !!trialRenewalMessage">
       <aside class="sidebar" :aria-label="presentation.showTemplateDirectory ? '模板目录' : '编辑操作区'">
         <section v-if="presentation.showTemplateDirectory" class="sidebar-section template-section">
           <div class="sidebar-title-row">
@@ -1971,15 +2471,17 @@ onBeforeUnmount(() => {
                 <div class="menu-anchor template-more-anchor">
                   <button class="template-more-button" type="button" aria-haspopup="menu"
                     :aria-expanded="activeTemplateMenuId === entry.item.id" :aria-label="`${entry.item.name}的更多操作`"
-                    :disabled="busy" @click.stop="toggleTemplateMenu(entry.item.id)">···</button>
+                    :disabled="writeActionsDisabled" :title="writeActionsHint"
+                    @click.stop="toggleTemplateMenu(entry.item.id)">···</button>
                   <div v-if="activeTemplateMenuId === entry.item.id" class="action-menu template-action-menu" role="menu">
-                    <button class="action-menu-item" role="menuitem" :disabled="busy"
-                      @click="requestDirectoryAction('rename', entry.item)">重命名</button>
+                    <button class="action-menu-item" role="menuitem" :disabled="writeActionsDisabled"
+                      :title="writeActionsHint" @click="requestDirectoryAction('rename', entry.item)">重命名</button>
                     <button v-if="entry.item.id !== templateCollection.defaultId" class="action-menu-item" role="menuitem"
-                      :disabled="busy" @click="requestDirectoryAction('default', entry.item)">设为默认模板</button>
+                      :disabled="writeActionsDisabled" :title="writeActionsHint"
+                      @click="requestDirectoryAction('default', entry.item)">设为默认模板</button>
                     <button class="action-menu-item action-menu-danger" role="menuitem"
-                      :disabled="busy || (entry.item.id === templateCollection.defaultId && templateCollection.templates.length > 1)"
-                      @click="requestDirectoryAction('remove', entry.item)">删除模板</button>
+                      :disabled="writeActionsDisabled || (entry.item.id === templateCollection.defaultId && templateCollection.templates.length > 1)"
+                      :title="writeActionsHint" @click="requestDirectoryAction('remove', entry.item)">删除模板</button>
                   </div>
                 </div>
               </div>
@@ -1991,26 +2493,29 @@ onBeforeUnmount(() => {
               >
                 <span class="template-item-copy">
                   <strong>自动模板</strong>
-                  <small>{{ templateFallback ? '只读回退' : '未保存' }}</small>
+                  <small>{{ templateFallback ? feedbackText("label.template.fallback") : '未保存' }}</small>
                 </span>
               </button>
             </template>
           </div>
           <div class="template-create menu-anchor">
             <button class="button button-secondary button-new-template" type="button" aria-haspopup="menu"
-              :aria-expanded="newTemplateMenuOpen" :disabled="busy || !templateLoaded || !templateSaveAllowed"
+              :aria-expanded="newTemplateMenuOpen" :disabled="writeActionsDisabled || !templateLoaded || !templateSaveAllowed"
+              :title="writeActionsHint"
               @click="toggleNewTemplateMenu">
               <span aria-hidden="true">＋</span> 新建模板
             </button>
             <div v-if="newTemplateMenuOpen" class="action-menu template-create-menu" role="menu">
               <button v-for="option in TEMPLATE_CREATION_OPTIONS" :key="option.kind"
-                class="action-menu-item" role="menuitem" @click="createTemplate(option.kind)">
+                class="action-menu-item" role="menuitem" :disabled="writeActionsDisabled"
+                :title="writeActionsHint" @click="createTemplate(option.kind)">
                 <span><strong>{{ option.label }}</strong><small>{{ option.description }}</small></span>
               </button>
             </div>
             <div v-if="templateCreateError" class="template-create-error" role="alert">
               <span>{{ templateCreateError }}</span>
-              <button type="button" :disabled="busy" @click="createTemplate(lastTemplateCreateKind)">重试创建</button>
+              <button type="button" :disabled="writeActionsDisabled" :title="writeActionsHint"
+                @click="createTemplate(lastTemplateCreateKind)">重试创建</button>
             </div>
           </div>
         </section>
@@ -2062,7 +2567,7 @@ onBeforeUnmount(() => {
             <p class="source-panel-hint">点击字段复制，粘贴到编辑区域</p>
           </div>
           <div v-if="activeEditorPanel === 'components'" class="sidebar-section editor-content">
-            <p class="component-hint">拖动组件到右侧画布；选中画布中的组件后，可在右侧属性面板进行设置。</p>
+            <p class="component-hint">拖动组件到画布；选中组件后在右侧属性面板设置。</p>
             <section v-for="group in DESIGNER_COMPONENT_GROUPS" :key="group.id" class="component-group">
               <strong class="editor-group-title">{{ group.label }}</strong>
               <button v-for="component in group.items" :key="component.type"
@@ -2100,15 +2605,16 @@ onBeforeUnmount(() => {
           <div class="workspace-actions">
             <button v-if="!isBatchMode || presentation.showRecordPicker"
               class="button button-secondary button-pick-record"
-              :disabled="busy" @click="chooseRecords">
+              :disabled="batchWorkspaceActions.recordPickerDisabled"
+              :title="batchWorkspaceActions.outputBlockReason || undefined" @click="chooseRecords">
               {{ recordPickerLabel }}
             </button>
             <div v-if="isBatchMode" class="batch-layout-switch" role="group" aria-label="批量排版">
-              <span>批量排版</span>
+              <!-- <span>批量排版</span> -->
               <button v-for="option in BATCH_LAYOUT_OPTIONS" :key="option.kind" type="button"
                 class="batch-layout-button" :class="{ 'batch-layout-button-active': option.kind === currentBatchLayout }"
-                :disabled="busy || option.kind === currentBatchLayout || !storedTemplate || selectedTemplateId === 'automatic'"
-                :title="option.description" @click="changeBatchLayout(option.kind)">
+                :disabled="writeActionsDisabled || option.kind === currentBatchLayout || !storedTemplate || selectedTemplateId === 'automatic'"
+                :title="writeActionsHint || option.description" @click="changeBatchLayout(option.kind)">
                 {{ option.label.replace('排版', '') }}
               </button>
             </div>
@@ -2116,21 +2622,25 @@ onBeforeUnmount(() => {
               :disabled="busy" @click="requestPreviewMode">
               <span aria-hidden="true">←</span> 返回{{ isBatchMode ? "批量预览" : "预览" }}
             </button>
-            <button v-if="presentation.showExitBatch" class="button button-tertiary" :disabled="busy"
-              @click="requestExitBatch">退出批量</button>
+            <button v-if="presentation.showExitBatch" class="button button-tertiary" :disabled="writeActionsDisabled"
+              :title="writeActionsHint" @click="requestExitBatch">退出批量</button>
             <button v-if="presentation.showOutputs" class="button button-secondary"
-              :disabled="batchWorkspaceActions.outputDisabled" @click="exportPdf">
+              :disabled="batchWorkspaceActions.outputDisabled"
+              :title="batchWorkspaceActions.outputBlockReason || undefined" @click="exportPdf">
               {{ batchWorkspaceActions.exportPdfLabel }}
             </button>
             <button v-if="presentation.showOutputs" class="button button-primary"
-              :disabled="batchWorkspaceActions.outputDisabled" @click="printOutput">
+              :disabled="batchWorkspaceActions.outputDisabled"
+              :title="batchWorkspaceActions.outputBlockReason || undefined" @click="printOutput">
               {{ batchWorkspaceActions.printLabel }}
             </button>
             <button v-if="presentation.showEditTemplate" class="button button-secondary"
-              :disabled="busy || !templateSelected || !templateSaveAllowed || (isBatchMode && !renderedPages)"
-              @click="enterEditMode">编辑模板</button>
+              :disabled="writeActionsDisabled || !templateSelected || !templateSaveAllowed || (isBatchMode && !renderedPages)"
+              :title="writeActionsHint" @click="enterEditMode">编辑模板</button>
             <button v-if="presentation.showSave" class="button button-primary"
-              :disabled="busy || !templateSaveAllowed" @click="saveTemplate()">保存模板</button>
+              :disabled="writeActionsDisabled || !templateSaveAllowed" :title="writeActionsHint"
+              :aria-busy="savingTemplate" @click="saveTemplate()"><span v-if="savingTemplate" class="save-button-spinner"
+                aria-hidden="true"></span>{{ savingTemplate ? '保存中…' : '保存模板' }}</button>
           </div>
         </header>
 
@@ -2140,28 +2650,105 @@ onBeforeUnmount(() => {
             :inert="!presentation.showDesigner ? true : undefined">
             <print-designer ref="designerRef" lang="zh" @ready="markDesignerReady" />
           </div>
+          <div v-if="canvasRebinding" class="canvas-rebind-mask" aria-hidden="true">
+            <span class="canvas-rebind-hint">{{ feedbackText("label.sync.canvas") }}</span>
+          </div>
           <section v-if="presentation.showPreview" ref="previewSurfaceRef" class="preview-surface" aria-label="打印预览">
-            <div v-if="previewHtml" class="preview-paper-wrap">
+            <div v-if="batchPreviewStale && !batchSavePreviewPending" class="preview-stale-action">
+              <button class="button button-outline" type="button" :disabled="busy" @click="refreshStaleBatchPreview">批量预览未刷新，点击重试</button>
+            </div>
+            <div v-if="previewHtml && !batchSavePreviewPending" class="preview-paper-wrap">
               <div class="preview-paper-size" :style="previewPaperStyle">
                 <iframe :srcdoc="previewHtml" :style="previewFrameStyle" title="打印预览"
                   class="preview-frame" scrolling="no" />
               </div>
             </div>
             <div v-else class="preview-empty">
-              <strong>{{ !hasSelectedRecord ? '请选择记录' : previewError ? '打印预览生成失败' : '正在生成打印预览' }}</strong>
+              <strong>{{ batchSavePreviewPending ? '正在生成批量预览' : !hasSelectedRecord ? '请选择记录' : emptyPreviewCopy.title }}</strong>
               <span v-if="!hasSelectedRecord">请先点击「选择记录」勾选需要打印的记录</span>
-              <span v-else-if="previewError">{{ previewError }}</span>
-              <span v-else-if="!templateLoaded">读取当前记录与模板中</span>
-              <span v-else>切回此标签页后，预览会继续生成</span>
-              <button v-if="previewError && hasSelectedRecord" class="button button-outline" :disabled="busy" @click="previewOutput">重试预览</button>
+              <span v-else-if="!batchSavePreviewPending && previewError">{{ previewError }}</span>
+              <span v-else-if="!batchSavePreviewPending && emptyPreviewCopy.hint">{{ emptyPreviewCopy.hint }}</span>
+              <button v-if="!batchSavePreviewPending && previewError && hasSelectedRecord" class="button button-outline" :disabled="busy" @click="previewOutput">重试预览</button>
             </div>
           </section>
         </div>
       </section>
     </section>
 
+    <section v-if="authState === 'checking'" class="authorization-overlay" role="status" aria-live="polite">
+      <div class="decision-card"><p>正在验证登录状态…</p></div>
+    </section>
+
+    <section v-if="authState === 'login' || authState === 'error'" class="authorization-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="authorization-title" aria-describedby="authorization-description">
+      <div class="decision-card">
+        <h2 id="authorization-title">温馨提示</h2>
+        <p id="authorization-description">{{ authState === 'error'
+          ? authErrorKind === 'permissions' ? '权限校验失败，请稍后重试' : '授权验证失败，请重试' : authReason === 'expired'
+          ? '用户的登录失效，重新请授权登录，才能正常使用功能' : '打印宝应用须由应用管理员安装。若尚未安装，请联系应用管理员完成安装，随后重新打开打印宝并授权登录；若已安装，可直接授权登录。' }}</p>
+        <p v-if="authError && authErrorKind !== 'permissions'" class="authorization-error" role="alert">{{ authError }}</p>
+        <div class="decision-actions">
+          <a v-if="authState === 'login'" ref="authInstallLinkRef" class="button button-outline" href="https://app.feishu.cn/app/cli_9feb186350fe900e"
+            target="_blank" rel="noopener noreferrer">安装应用</a>
+          <a v-if="authState === 'error' && authErrorKind === 'permissions'" ref="authPermissionContactRef"
+            class="button button-outline" :href="customerServiceUrl" target="_blank" rel="noopener noreferrer">联系客服</a>
+          <button v-if="authState === 'error' && authErrorKind === 'permissions'" ref="authRetryButtonRef" type="button" class="button button-primary"
+            @click="reloadCurrentPage">重新加载</button>
+          <button v-else-if="authState === 'error'" ref="authRetryButtonRef" type="button" class="button button-primary"
+            @click="checkStoredSidebarToken">重试</button>
+          <button v-else-if="authState === 'login'" ref="authLoginButtonRef" type="button" class="button button-primary" @click="feishuLogin">登录</button>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="authState === 'entitlement'" class="authorization-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="entitlement-title" aria-describedby="entitlement-description">
+      <div class="decision-card">
+        <h2 id="entitlement-title">温馨提示</h2>
+        <p id="entitlement-description">{{ authEntitlement === 'install'
+          ? '请先安装打印宝应用并购买多维表格边栏插件套餐，才能正常使用功能' : '您当前使用的多维表格边栏插件套餐已过期或多维表格边栏插件套餐未购买' }}</p>
+        <div class="decision-actions">
+          <a ref="authEntitlementContactRef" class="button button-outline" :href="customerServiceUrl"
+            target="_blank" rel="noopener noreferrer">联系客服</a>
+          <a ref="authEntitlementActionRef" class="button button-primary" :href="appManageUrl"
+            target="_blank" rel="noopener noreferrer">{{ authEntitlement === 'install' ? '安装应用' : '立即续费' }}</a>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="authState === 'verified' && trialRenewalMessage" class="authorization-overlay trial-renewal-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="trial-renewal-title" aria-describedby="trial-renewal-description">
+      <div class="decision-card">
+        <div class="trial-renewal-header">
+          <h2 id="trial-renewal-title">温馨提示</h2>
+          <button ref="trialRenewalCloseRef" type="button" class="button trial-renewal-close"
+            aria-label="关闭温馨提示" @click="closeTrialRenewalNotice">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <p id="trial-renewal-description" class="trial-renewal-description">{{ trialRenewalMessage }}</p>
+        <div class="decision-actions">
+          <a ref="trialRenewalContactRef" class="button button-outline" :href="customerServiceUrl"
+            target="_blank" rel="noopener noreferrer">联系客服</a>
+          <a ref="trialRenewalActionRef" class="button button-primary" :href="appManageUrl"
+            target="_blank" rel="noopener noreferrer">立即续费</a>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="authState === 'authorizing'" class="authorization-frame-overlay" role="dialog"
+      aria-modal="true" aria-label="飞书授权登录">
+      <div class="authorization-frame-toolbar">
+        <span>正在等待飞书授权…</span>
+        <button ref="authCloseButtonRef" type="button" class="button button-outline" @click="closeFeishuLogin">关闭</button>
+      </div>
+      <iframe ref="authFrameRef" class="authorization-frame" :src="authUrl" title="飞书授权登录" id="authUrl"/>
+    </section>
+
     <section
-      v-if="templateManagementDialog"
+      v-if="templateManagementDialog && authState === 'verified'"
       class="decision-overlay"
       role="dialog"
       aria-modal="true"
@@ -2171,47 +2758,46 @@ onBeforeUnmount(() => {
     >
       <div ref="templateManagementCardRef" class="decision-card template-management-card"
         @keydown.tab="trapTemplateManagementFocus">
-        <h2 id="template-management-title">
-          {{ templateManagementDialog.action === "rename" ? "重命名模板" : "删除模板" }}
-        </h2>
+        <h2 id="template-management-title">{{ templateManagementCopy.title }}</h2>
         <template v-if="templateManagementDialog.action === 'rename'">
-          <p id="template-management-description">输入一个便于识别的模板名称。</p>
+          <p id="template-management-description">{{ templateManagementCopy.body }}</p>
           <label class="template-name-field">
             <span>模板名称</span>
             <input ref="templateRenameInputRef" v-model="templateRenameInput" class="template-name-input"
               aria-label="模板名称" maxlength="50" @keydown.enter.prevent="confirmTemplateManagement" />
           </label>
         </template>
-        <p v-else id="template-management-description">删除“{{ templateManagementDialog.item.name }}”后无法恢复，其他模板不会受影响。</p>
+        <p v-else id="template-management-description">{{ templateManagementCopy.body }}</p>
         <div class="decision-actions">
           <button ref="templateManagementCancelRef" type="button" class="button button-quiet" :disabled="busy"
             @click="closeTemplateManagementDialog">取消</button>
           <button v-if="templateManagementDialog.action === 'rename'" type="button" class="button button-primary"
-            :disabled="templateManagementConfirmDisabled" @click="confirmTemplateManagement">保存名称</button>
-          <button v-else type="button" class="button button-danger" :disabled="templateManagementConfirmDisabled"
+            :disabled="templateManagementConfirmDisabled || !canEditBase" :title="writeActionsHint"
+            @click="confirmTemplateManagement">保存名称</button>
+          <button v-else type="button" class="button button-danger"
+            :disabled="templateManagementConfirmDisabled || !canEditBase" :title="writeActionsHint"
             @click="confirmTemplateManagement">确认删除</button>
         </div>
       </div>
     </section>
 
     <section
-      v-if="decisionDialog"
+      v-if="decisionDialog && authState === 'verified'"
       class="decision-overlay"
       role="dialog"
       aria-modal="true"
       aria-labelledby="unsaved-title"
     >
       <div class="decision-card">
-        <h2 id="unsaved-title">模板有未保存修改</h2>
-        <p v-if="decisionDialog === 'leave'">返回预览前，请先决定是否保存当前模板。</p>
-        <p v-else-if="decisionDialog === 'reload'">重新加载会覆盖当前模板草稿。</p>
-        <p v-else>读取其他记录或上下文前，请先处理当前模板草稿。</p>
+        <h2 id="unsaved-title">{{ decisionCopy.title }}</h2>
+        <p>{{ decisionCopy.body }}</p>
         <div class="decision-actions">
           <button class="button button-quiet" :disabled="busy" @click="resolveDecision('cancel')">继续编辑</button>
           <button class="button button-outline" :disabled="busy" @click="resolveDecision('discard')">放弃修改</button>
           <button
             class="button button-primary"
-            :disabled="busy || !templateSaveAllowed"
+            :disabled="writeActionsDisabled || !templateSaveAllowed"
+            :title="writeActionsHint"
             @click="resolveDecision('save')"
           >
             保存并继续
@@ -2263,6 +2849,7 @@ onBeforeUnmount(() => {
 .brand-block { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .brand-mark { width: 22px; height: 22px; display: grid; place-items: center; flex: 0 0 22px; border-radius: 5px; background: var(--ui-primary); color: #fff; font-size: 11px; font-weight: 700; }
 .brand-block h1 { margin: 0; font-size: 15px; line-height: 22px; font-weight: 600; white-space: nowrap; }
+.header-links { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 .workspace-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .batch-layout-switch { display: inline-flex; align-items: center; gap: 2px; min-height: 30px; padding: 2px; border: 1px solid var(--ui-divider); border-radius: 6px; background: var(--ui-surface-subtle); }
 .batch-layout-switch > span { padding: 0 6px; color: var(--ui-text-tertiary); font-size: 10px; white-space: nowrap; }
@@ -2299,9 +2886,11 @@ onBeforeUnmount(() => {
 .template-more-button:disabled,
 .data-source-row:disabled,
 .action-menu-item:disabled { cursor: not-allowed; color: var(--ui-text-disabled); background: var(--ui-surface-subtle); border-color: var(--ui-divider); }
+.header-link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
 .button-primary { border-color: var(--ui-primary); background: var(--ui-primary); color: #fff; }
 .button-primary:hover:not(:disabled) { border-color: var(--ui-primary-hover); background: var(--ui-primary-hover); }
 .button-primary:active:not(:disabled) { border-color: var(--ui-primary-pressed); background: var(--ui-primary-pressed); }
+.save-button-spinner { display: inline-block; width: 12px; height: 12px; flex: 0 0 12px; margin-right: 6px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -2px; animation: status-spin .8s linear infinite; }
 .button-danger { border-color: var(--ui-danger); background: var(--ui-danger); color: #fff; }
 .button-danger:hover:not(:disabled) { border-color: #b42318; background: #b42318; }
 .button-secondary, .button-outline { border-color: var(--ui-border); background: #fff; }
@@ -2313,9 +2902,14 @@ onBeforeUnmount(() => {
   z-index: 60;
   left: 50%;
   top: 112px;
+  /* 宽度按内容收缩再受上限约束：缺省 auto 时长主行会被次行的 100% 基宽挤成一字一行。 */
+  width: max-content;
   max-width: min(620px, calc(100vw - 24px));
+  box-sizing: border-box;
   min-height: 36px;
   display: flex;
+  /* 次行 flex-basis 为 100%，必须允许换行才真的独占一行（否则挤压主行）。 */
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 12px 16px;
@@ -2331,8 +2925,26 @@ onBeforeUnmount(() => {
 }
 .status-indicator { width: 18px; height: 18px; flex: 0 0 18px; color: #2ea121; }
 .status-line-error .status-indicator { color: var(--ui-danger); }
-.status-line-loading .status-indicator { color: var(--ui-primary); animation: status-spin .8s linear infinite; }
+.status-line-warning .status-indicator { color: var(--ui-warning); }
+.status-line-info .status-indicator { color: var(--ui-primary); }
+.status-line-success .status-indicator { color: #2ea121; }
+.status-line-progress .status-indicator { color: var(--ui-primary); animation: status-spin .8s linear infinite; }
 @keyframes status-spin { to { transform: rotate(360deg); } }
+.status-primary { flex: 1 1 auto; min-width: 0; }
+/* 次行是原因，单行省略，不把气泡撑高；order 让它排在按钮之后独占一行 */
+.status-detail {
+  order: 1;
+  flex: 0 0 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  padding-left: 26px;
+  color: var(--ui-text-secondary);
+  font-size: 13px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .status-retry-button { border: 0; padding: 0 2px; background: transparent; color: var(--ui-primary); font: inherit; font-weight: 500; cursor: pointer; }
 .status-retry-button:hover { color: var(--ui-primary-hover); }
 .workspace {
@@ -2425,8 +3037,11 @@ onBeforeUnmount(() => {
 .canvas-stage { position: relative; flex: 1; height: 100%; min-height: 0; overflow: hidden; background: var(--ui-workspace); }
 .designer-host { position: absolute; z-index: 1; inset: 0; height: 100%; min-height: 0; overflow: hidden; background: #fff; opacity: 1; }
 .designer-host-preview { opacity: 0; pointer-events: none; }
+.canvas-rebind-mask { position: absolute; z-index: 3; inset: 0; display: grid; place-items: center; background: rgba(255, 255, 255, 0.72); pointer-events: none; }
+.canvas-rebind-hint { padding: 6px 14px; border-radius: 999px; background: rgba(31, 35, 41, 0.78); color: #fff; font-size: 12px; line-height: 18px; }
 .designer-host print-designer { display: block; width: 100%; height: 100%; min-height: 0; }
 .preview-surface { position: absolute; z-index: 2; inset: 0; overflow: auto; padding: 18px 16px 0; background: var(--ui-workspace); scrollbar-width: thin; }
+.preview-stale-action { position: sticky; z-index: 1; top: 0; display: flex; justify-content: center; padding-bottom: 12px; }
 .preview-paper-wrap { min-height: 100%; display: flex; justify-content: center; align-items: flex-start; }
 .preview-paper-size { position: relative; flex: 0 0 auto; }
 .preview-frame { position: absolute; top: 0; left: 0; display: block; overflow: hidden; border: 0; background: transparent; box-shadow: none; transform-origin: top left; }
@@ -2437,6 +3052,22 @@ onBeforeUnmount(() => {
 .decision-card h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .decision-card p { margin: 10px 0 20px; color: var(--ui-text-secondary); font-size: 13px; line-height: 1.6; }
 .decision-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.authorization-overlay .decision-actions a.button { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.authorization-overlay { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 100vw; max-width: 100vw; padding: 20px; background: rgba(31, 35, 41, .46); }
+.authorization-overlay .decision-card { box-sizing: border-box; width: min(420px, 100%); min-width: 0; }
+.trial-renewal-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.trial-renewal-close { display: inline-grid; place-items: center; flex: 0 0 32px; width: 32px; min-height: 32px; padding: 0; color: var(--ui-text-secondary); }
+.authorization-overlay .decision-actions .button:focus-visible,
+.trial-renewal-close:focus-visible { outline: none; }
+.trial-renewal-close svg { width: 16px; height: 16px; }
+.trial-renewal-description { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .authorization-overlay .decision-card { width: calc(100vw - 40px); max-width: calc(100vw - 40px); }
+}
+.authorization-error { color: var(--ui-danger) !important; }
+.authorization-frame-overlay { position: fixed; inset: 0; z-index: 100; display: grid; grid-template-rows: auto minmax(0, 1fr); min-width: 0; background: var(--ui-surface); }
+.authorization-frame-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 45px; padding: 6px 12px; border-bottom: 1px solid var(--ui-divider); color: var(--ui-text-secondary); }
+.authorization-frame { display: block; width: 100%; height: 100%; min-width: 0; border: 0; background: var(--ui-surface); }
 .template-management-card { width: min(400px, 100%); }
 .template-name-field { display: grid; gap: 7px; margin: -4px 0 20px; color: var(--ui-text-secondary); font-size: 12px; }
 .template-name-input { width: 100%; height: 34px; border: 1px solid var(--ui-border); border-radius: 6px; padding: 0 10px; background: #fff; color: var(--ui-text); font: inherit; font-size: 13px; outline: none; }
@@ -2457,7 +3088,6 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 560px) {
   .app-shell { min-width: 320px; }
-  .brand-block h1 { display: none; }
   .workspace, .workspace-edit { grid-template-columns: 148px minmax(0, 1fr); }
   .workspace-toolbar { flex-wrap: wrap; }
   .workspace-actions .button { padding: 0 6px; font-size: 12px; }
@@ -2465,7 +3095,8 @@ onBeforeUnmount(() => {
 }
 @media (prefers-reduced-motion: reduce) {
   .button { transition: none; }
-  .status-line-loading .status-indicator { animation: none; }
+  .status-line-progress .status-indicator { animation: none; }
+  .save-button-spinner { animation: none; }
 }
 /* 侧边栏窄容器降级：极窄时模板/操作区改为顶部堆叠，画布占满剩余高度 */
 @media (max-width: 430px) {
